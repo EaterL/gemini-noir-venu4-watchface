@@ -1,0 +1,10 @@
+<strings>
+    <string id="AppName">Gemini Noir</string>
+    <string id="Sun">SUN</string>
+    <string id="Mon">MON</string>
+    <string id="Tue">TUE</string>
+    <string id="Wed">WED</string>
+    <string id="Thu">THU</string>
+    <string id="Fri">FRI</string>
+    <string id="Sat">SAT</string>
+</strings>

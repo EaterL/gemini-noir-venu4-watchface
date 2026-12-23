@@ -1,0 +1,9 @@
+<drawables>
+    <bitmap id="LauncherIcon" filename="launcher_icon.png"/>
+    <bitmap id="WatchBgMorning" filename="watch_bg_morning.png"/>
+    <bitmap id="WatchBg" filename="watch_bg.png"/>
+    <bitmap id="WatchBgEat" filename="watch_bg_eat.png"/>
+    <bitmap id="WatchBgEvening" filename="watch_bg_evening.png"/>
+    <bitmap id="WatchBgSleep" filename="watch_bg_sleep.png"/>
+    <bitmap id="WatchAodCat" filename="watch_aod_cat.png"/>
+</drawables>

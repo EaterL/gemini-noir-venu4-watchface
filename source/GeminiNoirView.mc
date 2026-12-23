@@ -798,10 +798,16 @@ class GeminiNoirView extends WatchUi.WatchFace {
                 var st = profile.sleepTime;
                 if (st != null) {
                     sleepStart = (st.value() / 60) % 1440;
+                    if (sleepStart < 0) {
+                        sleepStart += 1440;
+                    }
                 }
                 var wt = profile.wakeTime;
                 if (wt != null) {
                     wakeEnd = (wt.value() / 60) % 1440;
+                    if (wakeEnd < 0) {
+                        wakeEnd += 1440;
+                    }
                 }
             }
         }
@@ -816,14 +822,18 @@ class GeminiNoirView extends WatchUi.WatchFace {
             return SLOT_SLEEP;
         }
 
-        var morningEnd = (wakeEnd + 150) % 1440;
-        if (wakeEnd < morningEnd && mins >= wakeEnd && mins < morningEnd) {
+        // Morning wake-up window: first 2.5 hours after configured wakeTime (wrap-safe across midnight)
+        var sinceWake = (mins - wakeEnd + 1440) % 1440;
+        if (sinceWake < 150) {
             return SLOT_MORNING;
         }
 
         if ((mins >= 690 && mins < 810) || (mins >= 1080 && mins < 1170)) {
             return SLOT_EAT;
-        } else if (mins >= 1170 && mins < sleepStart) {
+        }
+
+        // Evening relax window: 19:30 onward until bedtime (including after-midnight bedtimes like 00:00 / 00:30 / 01:00!)
+        if (mins >= 1170 || (sleepStart < wakeEnd && mins < sleepStart)) {
             return SLOT_EVENING;
         }
         return SLOT_DAILY;

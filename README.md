@@ -33,7 +33,7 @@ ZipZipPipe 设定 Gemini 猫娘同款 **Garmin Venu 4（原生适配 41mm `390×
 
 ## 📦 直接下载安装到手表（免编译，推荐）
 
-前往本仓库右侧 **[Releases (`v1.1.0`)](https://github.com/EaterL/gemini-noir-venu4-watchface/releases/latest)** 按手表尺寸下载对应的 `.prg` 文件：
+前往本仓库右侧 **[Releases (`v1.1.1`)](https://github.com/EaterL/gemini-noir-venu4-watchface/releases/latest)** 按手表尺寸下载对应的 `.prg` 文件：
 - **Venu 4 (41mm)**：`GeminiNoir-venu441mm.prg`
 - **Venu 4 (45mm)**：`GeminiNoir-venu445mm.prg`
 

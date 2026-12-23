@@ -17,38 +17,68 @@ class GeminiNoirView extends WatchUi.WatchFace {
     private var _bgBitmap as BitmapResource?;
     private var _aodCatBitmap as BitmapResource?;
     private var _loadedSlot as Number = -1;
+
+    // Visibility & power state (paired with System.getDisplayMode() on Venu 4)
+    private var _visible as Boolean = false;
     private var _isSleeping as Boolean = false;
 
-    // 20 FPS high-power animation timer (strictly stopped during sleep/AOD)
+    // 20 FPS high-power animation timer (strictly stopped when hidden or in low power)
     private var _animTimer as Timer.Timer?;
     private var _animRunning as Boolean = false;
     private const ANIM_INTERVAL_MS = 50; // 20 FPS when wrist raised
 
-    // Sub-second & continuous animation clock anchors (from System.getTimer())
+    // Sub-second, continuous animation & phase-integrated heartbeat state
     private var _animOriginMs as Number = 0;
     private var _secAnchorMs as Number = 0;
+    private var _beatMs as Number = 0;
+    private var _beatPhase as Float = 0.0f;
     private var _lastClockSec as Number = -1;
     private var _lastDataMin as Number = -1;
     private var _lastDataSec as Number = -1;
 
+    // Pre-allocated polygon buffers to avoid per-frame GC allocations at 20 FPS
+    private var _star as Array<Graphics.Point2D> = [
+        [0, 0], [0, 0], [0, 0], [0, 0],
+        [0, 0], [0, 0], [0, 0], [0, 0]
+    ];
+    private var _tri as Array<Graphics.Point2D> = [[0, 0], [0, 0], [0, 0]];
+
+    // Non-adjacent 2D AOD pixel-shift orbit (normalized units; scaled by s)
+    // Both X and Y jump each minute so horizontal/vertical strokes do not stay pinned
+    // on the same scanlines across consecutive minutes, preserving full crisp image quality.
+    private const AOD_SHIFT_X as Array<Number> = [-9,  8, -5,  9,  0,  6, -9,  7];
+    private const AOD_SHIFT_Y as Array<Number> = [-8,  5,  8, -6, -9,  8,  4, -8];
+
     // Cached dynamic fonts (vector fonts on Venu 4, safe fallback to system fonts)
     private var _fontTime as Graphics.FontType = Graphics.FONT_NUMBER_MILD;
+    private var _fontAodTime as Graphics.FontType = Graphics.FONT_NUMBER_MILD;
     private var _fontSec as Graphics.FontType = Graphics.FONT_XTINY;
     private var _fontDate as Graphics.FontType = Graphics.FONT_XTINY;
     private var _fontStat as Graphics.FontType = Graphics.FONT_XTINY;
 
-    // Cached slow-changing sensor / calendar / profile values (avoid per-frame I/O at 20 FPS)
+    // Cached settings & schedule (refreshed on minute tick or setting change)
+    private var _lang as System.Language?;
+    private var _unit as System.UnitsSystem?;
+    private var _cachedIs24Hour as Boolean = true;
+    private var _cachedBurnIn as Boolean = true;
+    private var _sleepStart as Number = 1350; // fallback 22:30
+    private var _wakeEnd as Number = 360;     // fallback 06:00
+    private var _cachedWeekdays as Array<String>?;
+
+    // Cached formatted strings & sensor values (avoid per-frame I/O and string formatting at 20 FPS)
+    private var _hourText as String = "";
+    private var _minText as String = "";
+    private var _timeText as String = "";
+    private var _secText as String = "00";
     private var _cachedDateStr as String = "";
     private var _cachedTempStr as String = "--°";
     private var _cachedHrVal as Number? = null;
     private var _cachedHrStr as String = "--";
-    private var _cachedSteps as Number = 0;
-    private var _cachedStepGoal as Number = 8000;
+    private var _cachedSteps as Number = -1;
+    private var _cachedStepGoal as Number = 0;
+    private var _stepsText as String = "--";
     private var _cachedStress as Number? = null;
     private var _cachedSlot as Number = 1;
-    private var _cachedIs24Hour as Boolean = true;
-    private var _cachedBurnIn as Boolean = true;
-    private var _cachedWeekdays as Array<String>?;
 
     // Scene slot constants
     private const SLOT_MORNING = 0; // wakeTime .. wakeTime + 2.5h
@@ -79,50 +109,80 @@ class GeminiNoirView extends WatchUi.WatchFace {
         var nowMs = System.getTimer();
         _animOriginMs = nowMs;
         _secAnchorMs = nowMs;
+        _beatMs = nowMs;
     }
 
     function onLayout(dc as Dc) as Void {
         var h = dc.getHeight();
         initFonts(h);
-        loadWeekdayCache();
-        _aodCatBitmap = WatchUi.loadResource(Rez.Drawables.WatchAodCat) as BitmapResource;
+        if (_aodCatBitmap == null) {
+            _aodCatBitmap = WatchUi.loadResource(Rez.Drawables.WatchAodCat) as BitmapResource;
+        }
+        // Strict lazy-loading: do NOT load full-screen _bgBitmap here in case initial frame is AOD
+        _lastDataMin = -1;
+        _lastDataSec = -1;
+    }
 
-        var ct = System.getClockTime();
-        var ds = System.getDeviceSettings();
-        _cachedSlot = getTimeSlot(ct.hour, ct.min, ds);
-        ensureSceneBitmap(_cachedSlot);
+    private function invalidateCaches() as Void {
+        _lastDataMin = -1;
+        _lastDataSec = -1;
+        _lastClockSec = -1;
+        var nowMs = System.getTimer();
+        _animOriginMs = nowMs;
+        _secAnchorMs = nowMs;
+        _beatMs = nowMs;
+        _beatPhase = 0.0f;
+    }
+
+    private function isDisplayHighPower() as Boolean {
+        if (System has :getDisplayMode) {
+            return System.getDisplayMode() == System.DISPLAY_MODE_HIGH_POWER;
+        }
+        return !_isSleeping;
     }
 
     function onShow() as Void {
-        _lastDataMin = -1;
-        _lastDataSec = -1;
-        if (!_isSleeping) {
-            _animOriginMs = System.getTimer();
+        _visible = true;
+        invalidateCaches();
+        if (System has :getDisplayMode) {
+            _isSleeping = (System.getDisplayMode() != System.DISPLAY_MODE_HIGH_POWER);
+        } else {
+            _isSleeping = false;
+        }
+        if (!_isSleeping && isDisplayHighPower()) {
             startAnimTimer();
+        } else {
+            stopAnimTimer();
         }
     }
 
     function onHide() as Void {
+        _visible = false;
         stopAnimTimer();
     }
 
     function onEnterSleep() as Void {
         _isSleeping = true;
         stopAnimTimer();
-        WatchUi.requestUpdate();
+        if (_visible) {
+            WatchUi.requestUpdate();
+        }
     }
 
     function onExitSleep() as Void {
         _isSleeping = false;
-        _animOriginMs = System.getTimer();
-        _lastClockSec = -1;
-        _lastDataSec = -1;
-        startAnimTimer();
+        if (!_visible) {
+            return;
+        }
+        invalidateCaches();
+        if (isDisplayHighPower()) {
+            startAnimTimer();
+        }
         WatchUi.requestUpdate();
     }
 
     function onAnimTick() as Void {
-        if (!_isSleeping) {
+        if (_visible && !_isSleeping && _animRunning && isDisplayHighPower()) {
             WatchUi.requestUpdate();
         } else {
             stopAnimTimer();
@@ -130,7 +190,7 @@ class GeminiNoirView extends WatchUi.WatchFace {
     }
 
     private function startAnimTimer() as Void {
-        if (_isSleeping || _animRunning) {
+        if (!_visible || _isSleeping || _animRunning || !isDisplayHighPower()) {
             return;
         }
         try {
@@ -149,6 +209,8 @@ class GeminiNoirView extends WatchUi.WatchFace {
             try {
                 (_animTimer as Timer.Timer).stop();
             } catch (e) {
+                // Keep _animRunning true so any stray tick retries stop()
+                return;
             }
         }
         _animRunning = false;
@@ -156,12 +218,14 @@ class GeminiNoirView extends WatchUi.WatchFace {
 
     private function initFonts(h as Number) as Void {
         _fontTime = Graphics.FONT_NUMBER_MILD;
+        _fontAodTime = Graphics.FONT_NUMBER_MILD;
         _fontSec = Graphics.FONT_XTINY;
         _fontDate = Graphics.FONT_XTINY;
         _fontStat = Graphics.FONT_XTINY;
 
         if (Graphics has :getVectorFont) {
             var timePx = (h * 0.168f).toNumber();
+            var aodTimePx = (h * 0.145f).toNumber();
             var secPx = (h * 0.074f).toNumber();
             var datePx = (h * 0.060f).toNumber();
             var timeVec = Graphics.getVectorFont({
@@ -170,6 +234,14 @@ class GeminiNoirView extends WatchUi.WatchFace {
             });
             if (timeVec != null) {
                 _fontTime = timeVec;
+            }
+            // Lighter-stroke font for AOD to stay comfortably under Venu 4's 10% AMOLED luminance budget
+            var aodVec = Graphics.getVectorFont({
+                :face => ["YantramanavRegular", "BionicMedium", "RobotoRegular"],
+                :size => aodTimePx
+            });
+            if (aodVec != null) {
+                _fontAodTime = aodVec;
             }
             var secVec = Graphics.getVectorFont({
                 :face => ["BionicMedium", "RobotoMedium", "RobotoRegular"],
@@ -205,26 +277,36 @@ class GeminiNoirView extends WatchUi.WatchFace {
 
     private function refreshCachedData(clockTime as System.ClockTime) as Void {
         var curMin = clockTime.min;
+        var curTotalMin = clockTime.hour * 60 + curMin;
         var curSec = clockTime.sec;
-        var minChanged = (curMin != _lastDataMin);
-        var secChanged = (curSec != _lastDataSec);
 
-        if (!minChanged && !secChanged) {
+        if (curTotalMin == _lastDataMin && curSec == _lastDataSec) {
             return;
         }
 
         var devSettings = System.getDeviceSettings();
-        _cachedIs24Hour = devSettings.is24Hour;
         _cachedBurnIn = devSettings.requiresBurnInProtection;
 
-        // Re-check sleep/DND scene every second so manual Sleep/DND toggle reacts promptly
-        var newSlot = getTimeSlot(clockTime.hour, curMin, devSettings);
-        var slotChanged = (newSlot != _cachedSlot);
-        _cachedSlot = newSlot;
-        var isSleepScene = (_cachedSlot == SLOT_SLEEP);
+        var minChanged = (curTotalMin != _lastDataMin);
+
+        // Reload localized weekday strings if system language changed at runtime
+        if (_lang != devSettings.systemLanguage || _cachedWeekdays == null) {
+            _lang = devSettings.systemLanguage;
+            _cachedWeekdays = null;
+            loadWeekdayCache();
+            minChanged = true;
+        }
+
+        // Update cached HH, MM, HH:MM only when minute or 12/24h setting changes
+        if (minChanged || _cachedIs24Hour != devSettings.is24Hour) {
+            _cachedIs24Hour = devSettings.is24Hour;
+            _hourText = formatHour(clockTime.hour, _cachedIs24Hour);
+            _minText = curMin.format("%02d");
+            _timeText = _hourText + ":" + _minText;
+        }
 
         if (minChanged) {
-            _lastDataMin = curMin;
+            readSchedule();
             var dateInfo = Gregorian.info(Time.now(), Time.FORMAT_SHORT);
             var weekdayStr = getWeekdayLabel(dateInfo.day_of_week as Number);
             _cachedDateStr = Lang.format("$1$ $2$/$3$", [
@@ -232,30 +314,42 @@ class GeminiNoirView extends WatchUi.WatchFace {
                 (dateInfo.month as Number).format("%02d"),
                 (dateInfo.day as Number).format("%02d")
             ]);
-            _cachedTempStr = getTemperatureString(devSettings.temperatureUnits);
-            if (!isSleepScene) {
-                _cachedStress = queryStressScore();
-            } else {
-                _cachedStress = null;
-            }
-        } else if (slotChanged && isSleepScene) {
-            _cachedStress = null;
-        } else if (slotChanged && !isSleepScene && _cachedStress == null) {
-            _cachedStress = queryStressScore();
         }
 
-        if (secChanged) {
-            _lastDataSec = curSec;
-            _cachedHrVal = getHeartRateValue();
-            _cachedHrStr = (_cachedHrVal != null && (_cachedHrVal as Number) > 0)
-                ? (_cachedHrVal as Number).format("%d")
-                : "--";
-            if (!isSleepScene) {
-                var stepsInfo = getStepsInfo();
-                _cachedSteps = stepsInfo[0];
-                _cachedStepGoal = stepsInfo[1];
-            }
+        if (minChanged || _unit != devSettings.temperatureUnits) {
+            _unit = devSettings.temperatureUnits;
+            _cachedTempStr = getTemperatureString(devSettings.temperatureUnits);
         }
+
+        // Re-evaluate slot every second so manual DND/Sleep Mode toggle responds immediately
+        var priorSlot = _cachedSlot;
+        var isDnd = (devSettings has :doNotDisturb) && devSettings.doNotDisturb;
+        _cachedSlot = chooseSlot(curTotalMin, _sleepStart, _wakeEnd, isDnd);
+
+        if (_cachedSlot == SLOT_SLEEP) {
+            _cachedStress = null;
+        } else {
+            var info = ActivityMonitor.getInfo();
+            if (minChanged || priorSlot == SLOT_SLEEP) {
+                _cachedStress = queryStressScore(info);
+            }
+            if (info != null) {
+                var steps = info.steps;
+                var goal = info.stepGoal;
+                _cachedSteps = (steps != null && (steps as Number) >= 0) ? (steps as Number) : -1;
+                _cachedStepGoal = (goal != null && (goal as Number) > 0) ? (goal as Number) : 0;
+            } else {
+                _cachedSteps = -1;
+                _cachedStepGoal = 0;
+            }
+            _stepsText = formatSteps(_cachedSteps);
+        }
+
+        _cachedHrVal = getHeartRateValue();
+        _cachedHrStr = (_cachedHrVal != null) ? (_cachedHrVal as Number).format("%d") : "--";
+        _secText = curSec.format("%02d");
+        _lastDataMin = curTotalMin;
+        _lastDataSec = curSec;
     }
 
     function onUpdate(dc as Dc) as Void {
@@ -272,20 +366,27 @@ class GeminiNoirView extends WatchUi.WatchFace {
         dc.setColor(COLOR_BG, COLOR_BG);
         dc.clear();
 
+        // Display completely off: ensure timer stopped and skip rendering
+        if ((System has :getDisplayMode) && System.getDisplayMode() == System.DISPLAY_MODE_OFF) {
+            stopAnimTimer();
+            return;
+        }
+
         var clockTime = System.getClockTime();
         refreshCachedData(clockTime);
 
-        var hourStr = formatHour(clockTime.hour, _cachedIs24Hour);
-        var minStr = clockTime.min.format("%02d");
         var sec = clockTime.sec;
-        var secStr = sec.format("%02d");
         var isSleepScene = (_cachedSlot == SLOT_SLEEP);
+        var inLowPower = _isSleeping || !isDisplayHighPower();
 
         // AMOLED Burn-In Safe Always-On Display (AOD)
-        if (_isSleeping && _cachedBurnIn) {
+        if (inLowPower && _cachedBurnIn) {
             stopAnimTimer();
-            drawAod(dc, w, h, cx, cy, s, clockTime.min, hourStr + ":" + minStr, _cachedDateStr, _cachedTempStr, _cachedSteps, _cachedHrStr, _cachedStress, isSleepScene);
+            drawAod(dc, w, h, cx, cy, s, clockTime.min, _timeText, _cachedDateStr, _cachedTempStr, _cachedHrStr, _cachedStress, isSleepScene);
             return;
+        }
+        if (inLowPower) {
+            stopAnimTimer();
         }
 
         // High-power smooth 20 FPS timing
@@ -310,12 +411,12 @@ class GeminiNoirView extends WatchUi.WatchFace {
         }
         var tSec = animDeltaMs.toFloat() / 1000.0f;
 
-        // Dynamic theme aura color driven by Stress + Time of day / Garmin Sleep Mode
+        // Strict lazy-load of active scene bitmap (only when drawing active view)
         ensureSceneBitmap(_cachedSlot);
         var moodColor = getMoodColor(_cachedStress, _cachedSlot);
 
-        // Real-BPM cardiac lub-dub envelope [0.0 .. 1.0] for smooth 20 FPS halo & heart icon
-        var beatAmp = computeHeartbeatAmp(tSec, _cachedHrVal);
+        // Phase-continuous real-BPM cardiac lub-dub envelope [0.0 .. 1.0] (stops when HR invalid)
+        var beatAmp = computeHeartbeatAmp(nowMs, _cachedHrVal);
 
         // 1. Static rock-steady catgirl background (shifted slightly down to give larger top clock generous breathing room)
         if (_bgBitmap != null) {
@@ -339,7 +440,7 @@ class GeminiNoirView extends WatchUi.WatchFace {
 
         // 6. Top Row 2: Larger HH:MM strictly centered on cx (colon aligns with 12-o'clock & date!) + baseline-locked :SS
         var clockCenterY = (h * 0.187f).toNumber();
-        drawTopClockWithSeconds(dc, cx, clockCenterY, s, hourStr, minStr, secStr, fracSec, moodColor);
+        drawTopClockWithSeconds(dc, cx, clockCenterY, s, _hourText, _minText, _secText, fracSec, moodColor);
 
         // 7. Bottom Curved Data Dock with dark obsidian capsules for 100% contrast over art
         var sideY = (h * 0.785f).toNumber();
@@ -352,23 +453,39 @@ class GeminiNoirView extends WatchUi.WatchFace {
         // 8. Center-bottom: Steps & Progress Arc (hidden during Sleep Mode)
         if (!isSleepScene) {
             var stepY = (h * 0.878f).toNumber();
-            var stepStr = formatSteps(_cachedSteps);
             dc.setColor(COLOR_BG, Graphics.COLOR_TRANSPARENT);
-            dc.drawText(cx + 1, stepY + 1, _fontStat, stepStr, Graphics.TEXT_JUSTIFY_CENTER | Graphics.TEXT_JUSTIFY_VCENTER);
+            dc.drawText(cx + 1, stepY + 1, _fontStat, _stepsText, Graphics.TEXT_JUSTIFY_CENTER | Graphics.TEXT_JUSTIFY_VCENTER);
             dc.setColor(COLOR_ACCENT_LT, Graphics.COLOR_TRANSPARENT);
-            dc.drawText(cx, stepY, _fontStat, stepStr, Graphics.TEXT_JUSTIFY_CENTER | Graphics.TEXT_JUSTIFY_VCENTER);
+            dc.drawText(cx, stepY, _fontStat, _stepsText, Graphics.TEXT_JUSTIFY_CENTER | Graphics.TEXT_JUSTIFY_VCENTER);
 
-            drawBottomStepArc(dc, cx, cy, (w / 2) - (10.0f * s).toNumber(), s, _cachedSteps, _cachedStepGoal, moodColor);
+            if (_cachedSteps >= 0 && _cachedStepGoal > 0) {
+                drawBottomStepArc(dc, cx, cy, (w / 2) - (10.0f * s).toNumber(), s, _cachedSteps, _cachedStepGoal, moodColor);
+            }
         }
     }
 
-    private function computeHeartbeatAmp(tSec as Float, hrVal as Number?) as Float {
-        var bpm = (hrVal != null && (hrVal as Number) >= 40 && (hrVal as Number) <= 210)
-            ? (hrVal as Number).toFloat()
-            : 72.0f;
-        var period = 60.0f / bpm;
-        var cycles = tSec / period;
-        var u = cycles - Math.floor(cycles).toFloat(); // [0.0 .. 1.0)
+    private function computeHeartbeatAmp(nowMs as Number, hrVal as Number?) as Float {
+        var dt = nowMs - _beatMs;
+        _beatMs = nowMs;
+
+        // No valid HR -> stop pulsing honestly instead of faking 72 BPM
+        if (hrVal == null) {
+            _beatPhase = 0.0f;
+            return 0.0f;
+        }
+
+        var bpm = hrVal as Number;
+        if (bpm < 30 || bpm > 240) {
+            _beatPhase = 0.0f;
+            return 0.0f;
+        }
+
+        if (dt < 0 || dt > 1000) {
+            dt = 0;
+        }
+        _beatPhase += dt.toFloat() * bpm.toFloat() / 60000.0f;
+        _beatPhase -= Math.floor(_beatPhase).toFloat();
+        var u = _beatPhase;
 
         // Realistic cardiac lub-dub pulse curve
         if (u < 0.20f) {
@@ -511,15 +628,28 @@ class GeminiNoirView extends WatchUi.WatchFace {
         smoothSec as Float,
         accentColor as Number
     ) as Void {
-        // Silky 7-dot stardust tail trailing smoothly behind the gliding comet head
+        // Compute head once, then generate 7 trailing stardust dots via 2D rotation recurrence (-0.16s = -0.96 deg per step)
+        var ang = ((smoothSec * 6.0f) - 90.0f) * Math.PI.toFloat() / 180.0f;
+        var hx = radius.toFloat() * Math.cos(ang).toFloat();
+        var hy = radius.toFloat() * Math.sin(ang).toFloat();
+
+        var cosStep = 0.99985964f;
+        var sinStep = 0.01675438f;
+        var rx = hx;
+        var ry = hy;
+        for (var j = 0; j < 7; j++) {
+            var tx = rx * cosStep + ry * sinStep;
+            ry = ry * cosStep - rx * sinStep;
+            rx = tx;
+        }
+
+        // Draw far-to-near so brighter closer trail dots layer cleanly on top
         for (var i = 7; i >= 1; i--) {
-            var trailSec = smoothSec - (i.toFloat() * 0.16f);
-            if (trailSec < 0.0f) {
-                trailSec += 60.0f;
-            }
-            var pAng = ((trailSec * 6.0f) - 90.0f) * Math.PI.toFloat() / 180.0f;
-            var px = cx + Math.round(radius.toFloat() * Math.cos(pAng).toFloat()).toNumber();
-            var py = cy + Math.round(radius.toFloat() * Math.sin(pAng).toFloat()).toNumber();
+            var px = cx + Math.round(rx).toNumber();
+            var py = cy + Math.round(ry).toNumber();
+            var nx = rx * cosStep - ry * sinStep;
+            ry = ry * cosStep + rx * sinStep;
+            rx = nx;
 
             var col = COLOR_ARC_TRACK;
             var dotR = Math.round(1.0f * s).toNumber();
@@ -541,9 +671,8 @@ class GeminiNoirView extends WatchUi.WatchFace {
         }
 
         // Bright glowing comet head
-        var ang = ((smoothSec * 6.0f) - 90.0f) * Math.PI.toFloat() / 180.0f;
-        var sx = cx + Math.round(radius.toFloat() * Math.cos(ang).toFloat()).toNumber();
-        var sy = cy + Math.round(radius.toFloat() * Math.sin(ang).toFloat()).toNumber();
+        var sx = cx + Math.round(hx).toNumber();
+        var sy = cy + Math.round(hy).toNumber();
 
         dc.setColor(accentColor, Graphics.COLOR_TRANSPARENT);
         dc.fillCircle(sx, sy, Math.round(4.2f * s).toNumber());
@@ -632,8 +761,7 @@ class GeminiNoirView extends WatchUi.WatchFace {
         var midOff = Math.round(3.0f * s).toNumber();
         dc.setColor(color, Graphics.COLOR_TRANSPARENT);
         dc.fillCircle(x, y + midOff + 1, r);
-        var pts = [[x, y - topOff], [x - r, y + midOff], [x + r, y + midOff]];
-        dc.fillPolygon(pts);
+        drawTriangle(dc, x, y - topOff, x - r, y + midOff, x + r, y + midOff);
         dc.setColor(COLOR_FG, Graphics.COLOR_TRANSPARENT);
         dc.fillCircle(x - (2.0f * s).toNumber(), y + midOff, 1);
     }
@@ -679,12 +807,11 @@ class GeminiNoirView extends WatchUi.WatchFace {
             if (ratio > 1.0f) {
                 ratio = 1.0f;
             }
-            var sweep = (span * ratio).toNumber();
-            if (sweep < 2) {
-                sweep = 2;
+            var sweep = Math.round(span.toFloat() * ratio).toNumber();
+            if (sweep > 0) {
+                dc.setColor(accentColor, Graphics.COLOR_TRANSPARENT);
+                dc.drawArc(cx, cy, radius, Graphics.ARC_COUNTER_CLOCKWISE, startDeg, startDeg + sweep);
             }
-            dc.setColor(accentColor, Graphics.COLOR_TRANSPARENT);
-            dc.drawArc(cx, cy, radius, Graphics.ARC_COUNTER_CLOCKWISE, startDeg, startDeg + sweep);
         }
         dc.setPenWidth(1);
     }
@@ -700,39 +827,79 @@ class GeminiNoirView extends WatchUi.WatchFace {
         timeStr as String,
         dateStr as String,
         tempStr as String,
-        steps as Number,
         hrStr as String,
         stressVal as Number?,
         isSleepScene as Boolean
     ) as Void {
-        // Gentle pixel-shift every minute to protect Venu 4 AMOLED panel
-        var dx = ((minute % 5) - 2) * 3;
-        var dy = (((minute / 5) % 5) - 2) * 3;
+        // Non-adjacent 2D pixel-shift every minute (keeps crisp full-resolution line art without scanline artifacts,
+        // while Venu 4 enforces the 10% luminance cap and our dimmed AOD sits safely around ~5% luminance).
+        var idx = minute % AOD_SHIFT_X.size();
+        var dx = Math.round(AOD_SHIFT_X[idx].toFloat() * s).toNumber();
+        var dy = Math.round(AOD_SHIFT_Y[idx].toFloat() * s).toNumber();
+        var x = cx + dx;
 
-        // Clean matching vector clock in AOD
+        // Top AOD clock (dynamic safe width prevents circular bezel clipping on fallback fonts)
         dc.setColor(COLOR_AOD_TIME, Graphics.COLOR_TRANSPARENT);
-        dc.drawText(cx + dx, (h * 0.155f).toNumber() + dy, _fontTime, timeStr, Graphics.TEXT_JUSTIFY_CENTER | Graphics.TEXT_JUSTIFY_VCENTER);
+        drawAodSafeText(dc, x, (h * 0.165f).toNumber() + dy, _fontAodTime, timeStr, timeStr, (w * 0.52f).toNumber(), Graphics.FONT_NUMBER_MILD);
 
-        // Center crisp monoline vector catgirl (~6.7% lit pixels, shifts every minute)
+        // Center crisp monoline vector catgirl (~6.5% lit pixels, dimmed lavender)
         if (_aodCatBitmap != null) {
             var aodBmp = _aodCatBitmap as BitmapResource;
-            dc.drawBitmap(cx - (aodBmp.getWidth() / 2) + dx, cy - (aodBmp.getHeight() / 2) + (4.0f * s).toNumber() + dy, aodBmp);
+            dc.drawBitmap(x - (aodBmp.getWidth() / 2), cy - (aodBmp.getHeight() / 2) + (4.0f * s).toNumber() + dy, aodBmp);
         }
 
         // Tiny stress-tinted sparkle dot beside cat ear in AOD (omitted in Sleep Mode)
         if (!isSleepScene && stressVal != null) {
-            var aodMood = ((stressVal as Number) > 75) ? COLOR_HR : (((stressVal as Number) > 50) ? COLOR_TEMP : COLOR_ACCENT);
-            drawTinyStar(dc, cx - (w * 0.19f).toNumber() + dx, (h * 0.355f).toNumber() + dy, Math.round(4.0f * s).toNumber(), aodMood);
+            var aodMood = getMoodColor(stressVal, _cachedSlot);
+            drawTinyStar(dc, x - (w * 0.19f).toNumber(), (h * 0.355f).toNumber() + dy, Math.round(4.0f * s).toNumber(), aodMood);
         }
 
+        // Bottom AOD date/temp & steps/HR summary with circular-chord-safe width clamping (preserves CJK fallback!)
         dc.setColor(COLOR_AOD_SUB, Graphics.COLOR_TRANSPARENT);
-        dc.drawText(cx + dx, (h * 0.790f).toNumber() + dy, _fontDate, dateStr + "  " + tempStr, Graphics.TEXT_JUSTIFY_CENTER | Graphics.TEXT_JUSTIFY_VCENTER);
-        if (isSleepScene) {
-            dc.drawText(cx + dx, (h * 0.875f).toNumber() + dy, _fontDate, hrStr + " bpm", Graphics.TEXT_JUSTIFY_CENTER | Graphics.TEXT_JUSTIFY_VCENTER);
-        } else {
-            var summary = Lang.format("$1$  |  $2$ bpm", [formatSteps(steps), hrStr]);
-            dc.drawText(cx + dx, (h * 0.875f).toNumber() + dy, _fontDate, summary, Graphics.TEXT_JUSTIFY_CENTER | Graphics.TEXT_JUSTIFY_VCENTER);
+        var line1Full = dateStr + "  " + tempStr;
+        var line1Compact = dateStr + " " + tempStr;
+        drawAodSafeText(dc, x, (h * 0.790f).toNumber() + dy, _fontDate, line1Full, line1Compact, (w * 0.62f).toNumber(), Graphics.FONT_XTINY);
+
+        var hrLabel = hrStr + " bpm";
+        var line2Full = isSleepScene ? hrLabel : (_stepsText + "  |  " + hrLabel);
+        var line2Compact = isSleepScene ? hrStr : (_stepsText + " | " + hrStr);
+        drawAodSafeText(dc, x, (h * 0.875f).toNumber() + dy, _fontDate, line2Full, line2Compact, (w * 0.50f).toNumber(), Graphics.FONT_XTINY);
+    }
+
+    private function drawAodSafeText(
+        dc as Dc,
+        x as Number,
+        y as Number,
+        font as Graphics.FontType,
+        fullStr as String,
+        compactStr as String,
+        maxW as Number,
+        fallbackFont as Graphics.FontType
+    ) as Void {
+        var text = fullStr;
+        var useFont = font;
+        if (dc.getTextWidthInPixels(text, useFont) > maxW) {
+            text = compactStr;
         }
+        if (dc.getTextWidthInPixels(text, useFont) > maxW) {
+            useFont = fallbackFont;
+        }
+        if (dc.getTextWidthInPixels(text, useFont) > maxW) {
+            text = "--";
+        }
+        dc.drawText(x, y, useFont, text, Graphics.TEXT_JUSTIFY_CENTER | Graphics.TEXT_JUSTIFY_VCENTER);
+    }
+
+    private function setPt(p as Array<Graphics.Point2D>, i as Number, x as Number, y as Number) as Void {
+        p[i][0] = x;
+        p[i][1] = y;
+    }
+
+    private function drawTriangle(dc as Dc, x1 as Number, y1 as Number, x2 as Number, y2 as Number, x3 as Number, y3 as Number) as Void {
+        setPt(_tri, 0, x1, y1);
+        setPt(_tri, 1, x2, y2);
+        setPt(_tri, 2, x3, y3);
+        dc.fillPolygon(_tri);
     }
 
     private function drawTinyStar(dc as Dc, x as Number, y as Number, r as Number, color as Number) as Void {
@@ -740,17 +907,15 @@ class GeminiNoirView extends WatchUi.WatchFace {
             r = 2;
         }
         dc.setColor(color, Graphics.COLOR_TRANSPARENT);
-        var pts = [
-            [x, y - r],
-            [x + 1, y - 1],
-            [x + r, y],
-            [x + 1, y + 1],
-            [x, y + r],
-            [x - 1, y + 1],
-            [x - r, y],
-            [x - 1, y - 1]
-        ];
-        dc.fillPolygon(pts);
+        setPt(_star, 0, x, y - r);
+        setPt(_star, 1, x + 1, y - 1);
+        setPt(_star, 2, x + r, y);
+        setPt(_star, 3, x + 1, y + 1);
+        setPt(_star, 4, x, y + r);
+        setPt(_star, 5, x - 1, y + 1);
+        setPt(_star, 6, x - r, y);
+        setPt(_star, 7, x - 1, y - 1);
+        dc.fillPolygon(_star);
     }
 
     private function drawThermometerIcon(dc as Dc, x as Number, y as Number, s as Float, color as Number) as Void {
@@ -775,65 +940,45 @@ class GeminiNoirView extends WatchUi.WatchFace {
         dc.setColor(color, Graphics.COLOR_TRANSPARENT);
         dc.fillCircle(x - offsetX, topY, r);
         dc.fillCircle(x + offsetX, topY, r);
-        var pts = [
-            [x - wHalf, y - 1],
-            [x + wHalf, y - 1],
-            [x, y + tipY]
-        ];
-        dc.fillPolygon(pts);
+        drawTriangle(dc, x - wHalf, y - 1, x + wHalf, y - 1, x, y + tipY);
     }
 
-    private function getTimeSlot(hour as Number, minute as Number, devSettings as System.DeviceSettings) as Number {
-        if ((devSettings has :doNotDisturb) && devSettings.doNotDisturb) {
-            return SLOT_SLEEP;
-        }
-
-        var mins = hour * 60 + minute;
-
-        var sleepStart = 1350; // fallback 22:30
-        var wakeEnd = 360;     // fallback 06:00
+    private function readSchedule() as Void {
+        _sleepStart = 1350; // coherent default pair: 22:30 - 06:00
+        _wakeEnd = 360;
         if (Toybox has :UserProfile) {
-            var profile = UserProfile.getProfile();
-            if (profile != null) {
-                var st = profile.sleepTime;
-                if (st != null) {
-                    sleepStart = (st.value() / 60) % 1440;
-                    if (sleepStart < 0) {
-                        sleepStart += 1440;
-                    }
-                }
-                var wt = profile.wakeTime;
-                if (wt != null) {
-                    wakeEnd = (wt.value() / 60) % 1440;
-                    if (wakeEnd < 0) {
-                        wakeEnd += 1440;
-                    }
+            var p = UserProfile.getProfile();
+            if (p != null) {
+                var st = p.sleepTime;
+                var wt = p.wakeTime;
+                if (st != null && wt != null) {
+                    _sleepStart = ((st.value() / 60) % 1440 + 1440) % 1440;
+                    _wakeEnd = ((wt.value() / 60) % 1440 + 1440) % 1440;
                 }
             }
         }
+    }
 
-        var inSleepWindow = false;
-        if (sleepStart > wakeEnd) {
-            inSleepWindow = (mins >= sleepStart || mins < wakeEnd);
-        } else if (sleepStart < wakeEnd) {
-            inSleepWindow = (mins >= sleepStart && mins < wakeEnd);
-        }
-        if (inSleepWindow) {
+    // Modular schedule resolver: supports normal, after-midnight, night-shift, and disabled (st == wt) schedules
+    private function chooseSlot(m as Number, st as Number, wt as Number, dnd as Boolean) as Number {
+        if (dnd) {
             return SLOT_SLEEP;
         }
-
-        // Morning wake-up window: first 2.5 hours after configured wakeTime (wrap-safe across midnight)
-        var sinceWake = (mins - wakeEnd + 1440) % 1440;
-        if (sinceWake < 150) {
-            return SLOT_MORNING;
+        var sinceWake = (m - wt + 1440) % 1440;
+        if (st != wt) {
+            var awakeSpan = (st - wt + 1440) % 1440;
+            if (sinceWake >= awakeSpan) {
+                return SLOT_SLEEP;
+            }
+            if (sinceWake < 150) {
+                return SLOT_MORNING;
+            }
         }
-
-        if ((mins >= 690 && mins < 810) || (mins >= 1080 && mins < 1170)) {
+        if ((m >= 690 && m < 810) || (m >= 1080 && m < 1170)) {
             return SLOT_EAT;
         }
-
-        // Evening relax window: 19:30 onward until bedtime (including after-midnight bedtimes like 00:00 / 00:30 / 01:00!)
-        if (mins >= 1170 || (sleepStart < wakeEnd && mins < sleepStart)) {
+        var eveningDue = (st == wt) ? (m >= 1170) : (sinceWake >= (1170 - wt + 1440) % 1440);
+        if (eveningDue) {
             return SLOT_EVENING;
         }
         return SLOT_DAILY;
@@ -905,68 +1050,82 @@ class GeminiNoirView extends WatchUi.WatchFace {
     private function getTemperatureString(tempUnits as System.UnitsSystem) as String {
         var cond = Weather.getCurrentConditions();
         if (cond != null && cond.temperature != null) {
-            var c = cond.temperature as Number;
+            var c = (cond.temperature as Numeric).toFloat();
+            if (!(c >= -100.0f && c <= 80.0f)) {
+                return "--°";
+            }
             if (tempUnits == System.UNIT_STATUTE) {
-                var f = ((c * 9.0f) / 5.0f + 32.0f + 0.5f).toNumber();
+                var f = Math.round((c * 9.0f) / 5.0f + 32.0f).toNumber();
                 return f.format("%d") + "°";
             }
-            return c.format("%d") + "°";
+            return Math.round(c).toNumber().format("%d") + "°";
         }
         return "--°";
     }
 
-    private function getStepsInfo() as [Number, Number] {
-        var info = ActivityMonitor.getInfo();
-        var steps = 0;
-        var goal = 8000;
-        if (info != null) {
-            if (info.steps != null) {
-                steps = info.steps as Number;
-            }
-            if (info.stepGoal != null && (info.stepGoal as Number) > 0) {
-                goal = info.stepGoal as Number;
-            }
-        }
-        return [steps, goal];
-    }
-
     private function formatSteps(steps as Number) as String {
+        if (steps < 0) {
+            return "--";
+        }
+        if (steps >= 1000000) {
+            return "999k+";
+        }
         if (steps >= 1000) {
             var k = steps / 1000;
             var rem = steps % 1000;
-            return Lang.format("$1$,$2$", [k.format("%d"), rem.format("%03d")]);
+            return k.format("%d") + "," + rem.format("%03d");
         }
         return steps.format("%d");
     }
 
+    private function isValidHr(n as Number?) as Boolean {
+        return n != null && (n as Number) > 0 && (n as Number) < ActivityMonitor.INVALID_HR_SAMPLE;
+    }
+
+    private function isRecent(stamp as Time.Moment?, maxSec as Number) as Boolean {
+        if (stamp == null) {
+            return false;
+        }
+        var age = Time.now().value() - (stamp as Time.Moment).value();
+        return age >= -5 && age <= maxSec;
+    }
+
     private function getHeartRateValue() as Number? {
         var actInfo = Activity.getActivityInfo();
-        if (actInfo != null && actInfo.currentHeartRate != null) {
+        if (actInfo != null && isValidHr(actInfo.currentHeartRate)) {
             return actInfo.currentHeartRate as Number;
         }
         var iter = ActivityMonitor.getHeartRateHistory(1, true);
         if (iter != null) {
             var sample = iter.next();
-            if (sample != null && sample.heartRate != ActivityMonitor.INVALID_HR_SAMPLE) {
+            if (sample != null && isValidHr(sample.heartRate) && isRecent(sample.when, 120)) {
                 return sample.heartRate as Number;
             }
         }
         return null;
     }
 
-    private function queryStressScore() as Number? {
+    private function queryStressScore(info as ActivityMonitor.Info?) as Number? {
+        if (info != null && (info has :stressScore)) {
+            var sv = info.stressScore;
+            if (sv != null) {
+                var svNum = (sv as Numeric).toNumber();
+                if (svNum >= 0 && svNum <= 100) {
+                    return svNum;
+                }
+            }
+        }
         if ((Toybox has :SensorHistory) && (Toybox.SensorHistory has :getStressHistory)) {
             var iter = SensorHistory.getStressHistory({ :period => 1, :order => SensorHistory.ORDER_NEWEST_FIRST });
             if (iter != null) {
                 var sample = iter.next();
-                if (sample != null && sample.data != null) {
-                    return (sample.data as Numeric).toNumber();
+                if (sample != null && sample.data != null && isRecent(sample.when, 300)) {
+                    var v = Math.round((sample.data as Numeric).toFloat()).toNumber();
+                    if (v >= 0 && v <= 100) {
+                        return v;
+                    }
                 }
             }
-        }
-        var info = ActivityMonitor.getInfo();
-        if (info != null && (info has :stressScore) && info.stressScore != null) {
-            return info.stressScore as Number;
         }
         return null;
     }

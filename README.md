@@ -1,12 +1,14 @@
 # Gemini Noir — Garmin Venu 4 (41mm & 45mm) Watch Face
 
-ZipZipPipe 设定 Gemini 猫娘同款 **Garmin Venu 4（原生适配 41mm `390×390` 与 45mm `454×454` AMOLED）** 主页表盘，包含 **5 时段自动作息换图**、**上班打卡精准秒数**、**心率与压力实时联动动效**、**睡眠模式自动省电精简**，以及**矢量极简防烧屏息屏（AOD）猫猫**。
+ZipZipPipe 设定 Gemini 猫娘同款 **Garmin Venu 4（原生适配 41mm `390×390` 与 45mm `454×454` AMOLED）** 主页表盘，包含 **6 场景自动切换（5 时段作息 + 充电专属充能模式）**、**上班打卡精准秒数**、**心率与压力实时联动动效**、**睡眠模式自动省电精简**，以及**矢量极简防烧屏息屏（AOD）猫猫**。
 
 <p align="center">
   <img src="docs/preview-5-scenes.png" width="100%" alt="Gemini Noir 5-Period Catgirl Watch Face Scenes" />
 </p>
 
 <p align="center">
+  <img src="docs/preview-charging.gif" width="240" alt="Gemini Noir 20 FPS Charging Mode" />
+  &nbsp;&nbsp;&nbsp;
   <img src="docs/preview-aod.png" width="240" alt="Gemini Noir AMOLED Always-On Display" />
 </p>
 
@@ -16,12 +18,13 @@ ZipZipPipe 设定 Gemini 猫娘同款 **Garmin Venu 4（原生适配 41mm `390×
 
 - **双尺寸原生高清适配 & 像素级对齐排版**：同时支持 **Venu 4 41mm**（`venu441mm` · `390×390`）与 **Venu 4 45mm**（`venu445mm` · `454×454`），采用 Venu 4 原生矢量字体（`BionicBold` / `BionicMedium` / `NotoSansSCMedium`）自适应比例缩放，顶部 12 点刻度、星期日期与时间冒号严格中轴对齐，大小时间与实时秒数基线平齐，底部温度/心率配备暗夜胶囊底托确保在亮色立绘上清晰锐利。
 - **上班打卡精准秒数**：大号 `HH:MM` 右侧基线对齐显示实时秒数 `SS`，外圈附带 7 颗拖尾星光流星以 **20 FPS** 顺时针丝滑扫秒。
-- **5 时段全天陪伴自动切换**（运行时懒加载仅驻留当前 1 张背景图，省内存）：
+- **6 场景全天陪伴自动切换**（运行时懒加载仅驻留当前 1 张背景图，省内存）：
   - 🌅 **起床时段**（你设定起床时间后的 2.5 小时内）：披星空针织衫伸懒腰的晨光猫猫
   - ☀️ **日常办公**：经典原版星空猫猫
   - 🍜 **干饭时段**（`11:30–13:29` / `18:00–19:29`）：举筷吃拉面的元气干饭猫猫
   - ✨ **下班放松**（`19:30` 至就寝前）：捧星光热饮杯的暮紫放松猫猫
   - 🌙 **睡眠模式**（自动联动佳明 `UserProfile` 就寝/起床时间与手动睡眠/勿扰模式）：裹星空被子抱金星枕熟睡猫猫
+  - ⚡ **充电专属模式**（插电后按返回键切回表盘自动触发，拔线瞬间恢复当前作息时段）：手捧星光能量晶核的充能猫猫 + 20 FPS 电光薄荷青流光充能进度弧与能量光球（充满 `100%` 自动切换满电暖金双星光环；充电息屏 AOD 同步精简显示 `⚡ 电量%`）
 - **睡眠模式专属省电精简**：进入睡眠模式后**自动隐藏步数、步数进度弧并停止压力传感器轮询与压力表情**，仅保留时间、星期日期、温度与静息心率，更省电、夜间更清爽。
 - **20 FPS 实时传感器联动动效（仅亮屏运行，息屏自动停表省电）**：
   - **时间**：稳固静态猫娘立绘（不抖眼）+ 外圈 7 颗星光拖尾流星连续扫秒 + 两侧四角星丝滑呼吸闪烁；
@@ -33,7 +36,7 @@ ZipZipPipe 设定 Gemini 猫娘同款 **Garmin Venu 4（原生适配 41mm `390×
 
 ## 📦 直接下载安装到手表（免编译，推荐）
 
-前往本仓库右侧 **[Releases (`v1.1.1`)](https://github.com/EaterL/gemini-noir-venu4-watchface/releases/latest)** 按手表尺寸下载对应的 `.prg` 文件：
+前往本仓库右侧 **[Releases (`v1.2.0`)](https://github.com/EaterL/gemini-noir-venu4-watchface/releases/latest)** 按手表尺寸下载对应的 `.prg` 文件：
 - **Venu 4 (41mm)**：`GeminiNoir-venu441mm.prg`
 - **Venu 4 (45mm)**：`GeminiNoir-venu445mm.prg`
 

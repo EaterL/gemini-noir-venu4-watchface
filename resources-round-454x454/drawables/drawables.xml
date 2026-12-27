@@ -5,5 +5,6 @@
     <bitmap id="WatchBgEat" filename="watch_bg_eat.png"/>
     <bitmap id="WatchBgEvening" filename="watch_bg_evening.png"/>
     <bitmap id="WatchBgSleep" filename="watch_bg_sleep.png"/>
+    <bitmap id="WatchBgCharge" filename="watch_bg_charge.png"/>
     <bitmap id="WatchAodCat" filename="watch_aod_cat.png"/>
 </drawables>

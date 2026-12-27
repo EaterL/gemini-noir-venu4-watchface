@@ -42,6 +42,10 @@ class GeminiNoirView extends WatchUi.WatchFace {
         [0, 0], [0, 0], [0, 0], [0, 0]
     ];
     private var _tri as Array<Graphics.Point2D> = [[0, 0], [0, 0], [0, 0]];
+    private var _bolt as Array<Graphics.Point2D> = [
+        [0, 0], [0, 0], [0, 0],
+        [0, 0], [0, 0], [0, 0]
+    ];
 
     // Non-adjacent 2D AOD pixel-shift orbit (normalized units; scaled by s)
     // Both X and Y jump each minute so horizontal/vertical strokes do not stay pinned
@@ -79,6 +83,9 @@ class GeminiNoirView extends WatchUi.WatchFace {
     private var _stepsText as String = "--";
     private var _cachedStress as Number? = null;
     private var _cachedSlot as Number = 1;
+    private var _isCharging as Boolean = false;
+    private var _batteryPct as Number = 100;
+    private var _batteryText as String = "100%";
 
     // Scene slot constants
     private const SLOT_MORNING = 0; // wakeTime .. wakeTime + 2.5h
@@ -86,6 +93,7 @@ class GeminiNoirView extends WatchUi.WatchFace {
     private const SLOT_EAT     = 2; // 11:30 - 13:29, 18:00 - 19:29
     private const SLOT_EVENING = 3; // 19:30 - sleepTime
     private const SLOT_SLEEP   = 4; // sleepTime .. wakeTime or DND/Sleep Mode
+    private const SLOT_CHARGE  = 5; // Active when plugged into charger
 
     // Gemini Noir palette
     private const COLOR_BG          = 0x000000;
@@ -97,7 +105,10 @@ class GeminiNoirView extends WatchUi.WatchFace {
     private const COLOR_PILL_BG     = 0x0C0B16;
     private const COLOR_PILL_BORDER = 0x363152;
     private const COLOR_REST        = 0x7FD6A8; // Calm mint-sage (low stress)
-    private const COLOR_TEMP        = 0xF0C264; // Amber (echoes right eye / medium stress)
+    private const COLOR_CHARGE      = 0x5CE6C8; // Starlight electric mint-cyan (charging)
+    private const COLOR_CHARGE_LT   = 0xC4FFF2; // Bright streaming energy wave highlight
+    private const COLOR_BOLT        = 0xFFD460; // Warm electric gold lightning bolt
+    private const COLOR_TEMP        = 0xF0C264; // Amber (echoes right eye / medium stress / 100% full)
     private const COLOR_HR          = 0xF2798F; // Ruby  (echoes left eye / high HR / high stress)
     private const COLOR_SWEAT       = 0x7CC4FA; // Cute anime sweatdrop blue
     private const COLOR_AOD_TIME    = 0xB8B4D4;
@@ -321,16 +332,38 @@ class GeminiNoirView extends WatchUi.WatchFace {
             _cachedTempStr = getTemperatureString(devSettings.temperatureUnits);
         }
 
-        // Re-evaluate slot every second so manual DND/Sleep Mode toggle responds immediately
+        // Check real-time battery & charging state every second so plugging/unplugging reacts immediately
+        var stats = System.getSystemStats();
+        var nowCharging = false;
+        if (stats != null) {
+            if ((stats has :charging) && stats.charging) {
+                nowCharging = true;
+            }
+            if (stats.battery != null) {
+                var pct = Math.round((stats.battery as Numeric).toFloat()).toNumber();
+                if (pct < 0) {
+                    pct = 0;
+                } else if (pct > 100) {
+                    pct = 100;
+                }
+                if (pct != _batteryPct) {
+                    _batteryPct = pct;
+                    _batteryText = pct.format("%d") + "%";
+                }
+            }
+        }
+        _isCharging = nowCharging;
+
+        // Re-evaluate slot every second so charging or manual DND/Sleep Mode toggle responds immediately
         var priorSlot = _cachedSlot;
         var isDnd = (devSettings has :doNotDisturb) && devSettings.doNotDisturb;
-        _cachedSlot = chooseSlot(curTotalMin, _sleepStart, _wakeEnd, isDnd);
+        _cachedSlot = _isCharging ? SLOT_CHARGE : chooseSlot(curTotalMin, _sleepStart, _wakeEnd, isDnd);
 
-        if (_cachedSlot == SLOT_SLEEP) {
+        if (_cachedSlot == SLOT_SLEEP || _cachedSlot == SLOT_CHARGE) {
             _cachedStress = null;
         } else {
             var info = ActivityMonitor.getInfo();
-            if (minChanged || priorSlot == SLOT_SLEEP) {
+            if (minChanged || priorSlot == SLOT_SLEEP || priorSlot == SLOT_CHARGE) {
                 _cachedStress = queryStressScore(info);
             }
             if (info != null) {
@@ -377,12 +410,13 @@ class GeminiNoirView extends WatchUi.WatchFace {
 
         var sec = clockTime.sec;
         var isSleepScene = (_cachedSlot == SLOT_SLEEP);
+        var isChargeScene = (_cachedSlot == SLOT_CHARGE);
         var inLowPower = _isSleeping || !isDisplayHighPower();
 
         // AMOLED Burn-In Safe Always-On Display (AOD)
         if (inLowPower && _cachedBurnIn) {
             stopAnimTimer();
-            drawAod(dc, w, h, cx, cy, s, clockTime.min, _timeText, _cachedDateStr, _cachedTempStr, _cachedHrStr, _cachedStress, isSleepScene);
+            drawAod(dc, w, h, cx, cy, s, clockTime.min, _timeText, _cachedDateStr, _cachedTempStr, _cachedHrStr, _cachedStress, isSleepScene, isChargeScene);
             return;
         }
         if (inLowPower) {
@@ -417,6 +451,10 @@ class GeminiNoirView extends WatchUi.WatchFace {
 
         // Phase-continuous real-BPM cardiac lub-dub envelope [0.0 .. 1.0] (stops when HR invalid)
         var beatAmp = computeHeartbeatAmp(nowMs, _cachedHrVal);
+        // While charging off-wrist, drive twin side halo with a smooth 20 FPS energy recharge wave
+        var haloAmp = isChargeScene
+            ? (0.5f + 0.5f * Math.sin(tSec * 2.6f).toFloat())
+            : beatAmp;
 
         // 1. Static rock-steady catgirl background (shifted slightly down to give larger top clock generous breathing room)
         if (_bgBitmap != null) {
@@ -425,14 +463,14 @@ class GeminiNoirView extends WatchUi.WatchFace {
             dc.drawBitmap(cx - (bmp.getWidth() / 2), cy - (bmp.getHeight() / 2) + baseBgOffsetY, bmp);
         }
 
-        // 2. Smooth 20 FPS Heartbeat + Stress concentric pulse halo framing catgirl
-        drawHeartbeatHalo(dc, cx, cy + (10.0f * s).toNumber(), (w * 0.345f).toNumber(), s, beatAmp, _cachedHrVal, moodColor);
+        // 2. Smooth 20 FPS Heartbeat / Energy Recharge concentric pulse halo framing catgirl
+        drawHeartbeatHalo(dc, cx, cy + (10.0f * s).toNumber(), (w * 0.345f).toNumber(), s, haloAmp, _cachedHrVal, moodColor);
 
         // 3. Silky 20 FPS outer bezel Shooting-Star Second Comet
         drawSecondComet(dc, cx, cy, (w / 2) - (5.0f * s).toNumber(), s, smoothSec, moodColor);
 
-        // 4. Smooth 20 FPS orbiting Gemini 4-point stars + Stress-reactive anime emote
-        drawFloatingStarsAndMood(dc, w, h, s, tSec, _cachedStress, moodColor, isSleepScene);
+        // 4. Smooth 20 FPS orbiting Gemini 4-point stars + Stress / Charging anime emblem
+        drawFloatingStarsAndMood(dc, w, h, s, tSec, _cachedStress, moodColor, isSleepScene, isChargeScene);
 
         // 5. Top Row 1: Compact Weekday & Date strictly centered on vertical axis cx
         var dateY = (h * 0.088f).toNumber();
@@ -450,8 +488,10 @@ class GeminiNoirView extends WatchUi.WatchFace {
         drawTempPill(dc, leftX, sideY, s, _cachedTempStr);
         drawHrPill(dc, rightX, sideY, s, _cachedHrStr, beatAmp);
 
-        // 8. Center-bottom: Steps & Progress Arc (hidden during Sleep Mode)
-        if (!isSleepScene) {
+        // 8. Center-bottom: Charging Streaming Energy Dock OR Steps & Progress Arc (hidden during Sleep Mode)
+        if (isChargeScene) {
+            drawBottomChargeDock(dc, cx, cy, (h * 0.878f).toNumber(), (w / 2) - (10.0f * s).toNumber(), s, tSec, _batteryPct, _batteryText, moodColor);
+        } else if (!isSleepScene) {
             var stepY = (h * 0.878f).toNumber();
             dc.setColor(COLOR_BG, Graphics.COLOR_TRANSPARENT);
             dc.drawText(cx + 1, stepY + 1, _fontStat, _stepsText, Graphics.TEXT_JUSTIFY_CENTER | Graphics.TEXT_JUSTIFY_VCENTER);
@@ -719,7 +759,8 @@ class GeminiNoirView extends WatchUi.WatchFace {
         tSec as Float,
         stressVal as Number?,
         moodColor as Number,
-        isSleepScene as Boolean
+        isSleepScene as Boolean,
+        isChargeScene as Boolean
     ) as Void {
         // Silky 20 FPS orbiting Gemini 4-point stars pushed slightly outward to frame her cleanly
         var sBobA = Math.round(Math.sin(tSec * 1.8f).toFloat() * 5.0f * s).toNumber();
@@ -734,9 +775,18 @@ class GeminiNoirView extends WatchUi.WatchFace {
             return;
         }
 
-        // Stress-reactive cute anime mood emblem floating beside her upper-left cat ear
+        // Stress or Charging anime emblem floating beside her upper-left cat ear
         var emoteX = (w * 0.195f).toNumber();
         var emoteY = (h * 0.355f).toNumber();
+
+        if (isChargeScene) {
+            var floatY = emoteY + Math.round(Math.sin(tSec * 3.4f).toFloat() * 2.5f * s).toNumber();
+            var boltScale = s * (1.0f + 0.10f * Math.sin(tSec * 5.0f).toFloat());
+            drawBoltIcon(dc, emoteX, floatY, boltScale, COLOR_BOLT);
+            var spR = Math.round((3.4f + 1.0f * Math.sin(tSec * 4.0f).toFloat()) * s).toNumber();
+            drawTinyStar(dc, emoteX - (11.0f * s).toNumber(), emoteY + (10.0f * s).toNumber(), spR, moodColor);
+            return;
+        }
 
         if (stressVal != null && (stressVal as Number) > 75) {
             // High stress (>75): Smooth pulsing anime anger/alert mark
@@ -778,6 +828,101 @@ class GeminiNoirView extends WatchUi.WatchFace {
         dc.drawLine(x + r, y + 2, x + 2, y + 2);
         dc.drawLine(x + 2, y + 2, x + 2, y + r);
         dc.setPenWidth(1);
+    }
+
+    private function drawBottomChargeDock(
+        dc as Dc,
+        cx as Number,
+        cy as Number,
+        labelY as Number,
+        radius as Number,
+        s as Float,
+        tSec as Float,
+        pct as Number,
+        pctStr as String,
+        accentColor as Number
+    ) as Void {
+        // 1. Optically centered [⚡ 86%] label above the charging arc
+        var textW = dc.getTextWidthInPixels(pctStr, _fontStat);
+        var boltW = Math.round(11.0f * s).toNumber();
+        var gap = Math.round(4.0f * s).toNumber();
+        var groupW = boltW + gap + textW;
+        var startX = cx - (groupW / 2);
+        var boltPulse = (pct >= 100) ? s : (s * (1.0f + 0.12f * Math.sin(tSec * 5.2f).toFloat()));
+
+        drawBoltIcon(dc, startX + (boltW / 2), labelY, boltPulse, COLOR_BOLT);
+        dc.setColor(COLOR_BG, Graphics.COLOR_TRANSPARENT);
+        dc.drawText(startX + boltW + gap + 1, labelY + 1, _fontStat, pctStr, Graphics.TEXT_JUSTIFY_LEFT | Graphics.TEXT_JUSTIFY_VCENTER);
+        dc.setColor((pct >= 100) ? COLOR_BOLT : COLOR_CHARGE_LT, Graphics.COLOR_TRANSPARENT);
+        dc.drawText(startX + boltW + gap, labelY, _fontStat, pctStr, Graphics.TEXT_JUSTIFY_LEFT | Graphics.TEXT_JUSTIFY_VCENTER);
+
+        // 2. Streaming 20 FPS energy progress arc
+        var startDeg = 232;
+        var endDeg = 308;
+        var span = endDeg - startDeg;
+        var penW = Math.round(5.0f * s).toNumber();
+        if (penW < 3) {
+            penW = 3;
+        }
+
+        dc.setPenWidth(penW);
+        dc.setColor(COLOR_ARC_TRACK, Graphics.COLOR_TRANSPARENT);
+        dc.drawArc(cx, cy, radius, Graphics.ARC_COUNTER_CLOCKWISE, startDeg, endDeg);
+
+        var clamped = (pct < 0) ? 0 : ((pct > 100) ? 100 : pct);
+        var sweep = Math.round(span.toFloat() * (clamped.toFloat() / 100.0f)).toNumber();
+        if (sweep > 0) {
+            dc.setColor(accentColor, Graphics.COLOR_TRANSPARENT);
+            dc.drawArc(cx, cy, radius, Graphics.ARC_COUNTER_CLOCKWISE, startDeg, startDeg + sweep);
+
+            if (clamped < 100 && sweep >= 4) {
+                // 20 FPS streaming highlight wave + glowing energy spark travelling along filled arc
+                var cyc = tSec * 0.85f;
+                var u = cyc - Math.floor(cyc).toFloat(); // [0.0 .. 1.0)
+                var headOff = (u * sweep.toFloat()).toNumber();
+                var segStart = startDeg + headOff - 6;
+                if (segStart < startDeg) {
+                    segStart = startDeg;
+                }
+                var segEnd = startDeg + headOff;
+                if (segEnd > segStart) {
+                    dc.setColor(COLOR_CHARGE_LT, Graphics.COLOR_TRANSPARENT);
+                    dc.drawArc(cx, cy, radius, Graphics.ARC_COUNTER_CLOCKWISE, segStart, segEnd);
+                }
+
+                // Glowing spark orb at the streaming wave front (Garmin CCW deg: 0=3 o'clock, 270=6 o'clock)
+                var orbRad = -(startDeg + headOff).toFloat() * Math.PI.toFloat() / 180.0f;
+                var ox = cx + Math.round(radius.toFloat() * Math.cos(orbRad).toFloat()).toNumber();
+                var oy = cy + Math.round(radius.toFloat() * Math.sin(orbRad).toFloat()).toNumber();
+                dc.setColor(COLOR_CHARGE_LT, Graphics.COLOR_TRANSPARENT);
+                dc.fillCircle(ox, oy, Math.round(3.6f * s).toNumber());
+                dc.setColor(COLOR_FG, Graphics.COLOR_TRANSPARENT);
+                dc.fillCircle(ox, oy, Math.round(2.0f * s).toNumber());
+            } else if (clamped >= 100) {
+                // Full charge: twin golden starlight sparkles flanking the completed energy bar
+                var leftRad = -227.0f * Math.PI.toFloat() / 180.0f;
+                var rightRad = -313.0f * Math.PI.toFloat() / 180.0f;
+                var starR = Math.round((3.5f + 1.0f * Math.sin(tSec * 3.5f).toFloat()) * s).toNumber();
+                drawTinyStar(dc, cx + Math.round(radius.toFloat() * Math.cos(leftRad).toFloat()).toNumber(), cy + Math.round(radius.toFloat() * Math.sin(leftRad).toFloat()).toNumber(), starR, COLOR_BOLT);
+                drawTinyStar(dc, cx + Math.round(radius.toFloat() * Math.cos(rightRad).toFloat()).toNumber(), cy + Math.round(radius.toFloat() * Math.sin(rightRad).toFloat()).toNumber(), starR, COLOR_BOLT);
+            }
+        }
+        dc.setPenWidth(1);
+    }
+
+    private function drawBoltIcon(dc as Dc, x as Number, y as Number, scale as Float, color as Number) as Void {
+        var hTop = Math.round(8.0f * scale).toNumber();
+        var wMid = Math.round(4.8f * scale).toNumber();
+        var wIn = Math.round(1.0f * scale).toNumber();
+        var yMid = Math.round(1.2f * scale).toNumber();
+        dc.setColor(color, Graphics.COLOR_TRANSPARENT);
+        setPt(_bolt, 0, x + wIn, y - hTop);
+        setPt(_bolt, 1, x - wMid, y + yMid);
+        setPt(_bolt, 2, x - 1, y + yMid);
+        setPt(_bolt, 3, x - wIn, y + hTop);
+        setPt(_bolt, 4, x + wMid, y - yMid);
+        setPt(_bolt, 5, x + 1, y - yMid);
+        dc.fillPolygon(_bolt);
     }
 
     private function drawBottomStepArc(
@@ -829,7 +974,8 @@ class GeminiNoirView extends WatchUi.WatchFace {
         tempStr as String,
         hrStr as String,
         stressVal as Number?,
-        isSleepScene as Boolean
+        isSleepScene as Boolean,
+        isChargeScene as Boolean
     ) as Void {
         // Non-adjacent 2D pixel-shift every minute (keeps crisp full-resolution line art without scanline artifacts,
         // while Venu 4 enforces the 10% luminance cap and our dimmed AOD sits safely around ~5% luminance).
@@ -848,22 +994,36 @@ class GeminiNoirView extends WatchUi.WatchFace {
             dc.drawBitmap(x - (aodBmp.getWidth() / 2), cy - (aodBmp.getHeight() / 2) + (4.0f * s).toNumber() + dy, aodBmp);
         }
 
-        // Tiny stress-tinted sparkle dot beside cat ear in AOD (omitted in Sleep Mode)
-        if (!isSleepScene && stressVal != null) {
+        // Tiny stress or charging emblem beside cat ear in AOD (omitted in Sleep Mode)
+        if (isChargeScene) {
+            drawBoltIcon(dc, x - (w * 0.19f).toNumber(), (h * 0.355f).toNumber() + dy, s * 0.85f, COLOR_CHARGE);
+        } else if (!isSleepScene && stressVal != null) {
             var aodMood = getMoodColor(stressVal, _cachedSlot);
             drawTinyStar(dc, x - (w * 0.19f).toNumber(), (h * 0.355f).toNumber() + dy, Math.round(4.0f * s).toNumber(), aodMood);
         }
 
-        // Bottom AOD date/temp & steps/HR summary with circular-chord-safe width clamping (preserves CJK fallback!)
+        // Bottom AOD date/temp & steps/HR or charging summary with circular-chord-safe width clamping
         dc.setColor(COLOR_AOD_SUB, Graphics.COLOR_TRANSPARENT);
         var line1Full = dateStr + "  " + tempStr;
         var line1Compact = dateStr + " " + tempStr;
         drawAodSafeText(dc, x, (h * 0.790f).toNumber() + dy, _fontDate, line1Full, line1Compact, (w * 0.62f).toNumber(), Graphics.FONT_XTINY);
 
-        var hrLabel = hrStr + " bpm";
-        var line2Full = isSleepScene ? hrLabel : (_stepsText + "  |  " + hrLabel);
-        var line2Compact = isSleepScene ? hrStr : (_stepsText + " | " + hrStr);
-        drawAodSafeText(dc, x, (h * 0.875f).toNumber() + dy, _fontDate, line2Full, line2Compact, (w * 0.50f).toNumber(), Graphics.FONT_XTINY);
+        var line2Y = (h * 0.875f).toNumber() + dy;
+        if (isChargeScene) {
+            var chgText = _batteryText;
+            var chgW = dc.getTextWidthInPixels(chgText, _fontDate);
+            var bW = Math.round(9.0f * s).toNumber();
+            var bGap = Math.round(4.0f * s).toNumber();
+            var startBx = x - ((bW + bGap + chgW) / 2);
+            drawBoltIcon(dc, startBx + (bW / 2), line2Y, s * 0.75f, COLOR_CHARGE);
+            dc.setColor(COLOR_AOD_TIME, Graphics.COLOR_TRANSPARENT);
+            dc.drawText(startBx + bW + bGap, line2Y, _fontDate, chgText, Graphics.TEXT_JUSTIFY_LEFT | Graphics.TEXT_JUSTIFY_VCENTER);
+        } else {
+            var hrLabel = hrStr + " bpm";
+            var line2Full = isSleepScene ? hrLabel : (_stepsText + "  |  " + hrLabel);
+            var line2Compact = isSleepScene ? hrStr : (_stepsText + " | " + hrStr);
+            drawAodSafeText(dc, x, line2Y, _fontDate, line2Full, line2Compact, (w * 0.50f).toNumber(), Graphics.FONT_XTINY);
+        }
     }
 
     private function drawAodSafeText(
@@ -998,12 +1158,17 @@ class GeminiNoirView extends WatchUi.WatchFace {
             resId = Rez.Drawables.WatchBgEvening;
         } else if (slot == SLOT_SLEEP) {
             resId = Rez.Drawables.WatchBgSleep;
+        } else if (slot == SLOT_CHARGE) {
+            resId = Rez.Drawables.WatchBgCharge;
         }
         _bgBitmap = WatchUi.loadResource(resId) as BitmapResource;
         _loadedSlot = slot;
     }
 
     private function getMoodColor(stressVal as Number?, slot as Number) as Number {
+        if (slot == SLOT_CHARGE) {
+            return (_batteryPct >= 100) ? COLOR_BOLT : COLOR_CHARGE;
+        }
         if (stressVal != null) {
             var sv = stressVal as Number;
             if (sv > 75) {
